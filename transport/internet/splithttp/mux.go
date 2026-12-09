@@ -10,6 +10,7 @@ import (
 
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/core"
 )
 
 type XmuxConn interface {
@@ -47,6 +48,15 @@ type XmuxManager struct {
 	connections int32
 	newConnFunc func() XmuxConn
 	xmuxClients []*XmuxClient
+	instance    *core.Instance
+}
+
+func (m *XmuxManager) Close() {
+	for _, xmuxClient := range m.xmuxClients {
+		xmuxClient.NotUsed.Store(true)
+		xmuxClient.maybeClose()
+	}
+	m.xmuxClients = nil
 }
 
 func NewXmuxManager(xmuxConfig XmuxConfig, newConnFunc func() XmuxConn) *XmuxManager {

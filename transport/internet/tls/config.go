@@ -20,6 +20,7 @@ import (
 	"github.com/xtls/xray-core/common/protocol/tls/cert"
 	"github.com/xtls/xray-core/transport/internet"
 	"golang.org/x/crypto/x509roots/fallback/bundle"
+	_ "golang.org/x/crypto/x509roots/fallback"
 )
 
 var globalSessionCache = tls.NewLRUClientSessionCache(128)
@@ -282,6 +283,9 @@ func (c *Config) parseServerName() string {
 }
 
 func (r *RandCarrier) verifyPeerCert(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) (err error) {
+	if r.AllowInsecure && len(r.PinnedPeerCertSha256) == 0 && len(r.VerifyPeerCertByName) == 0 {
+		return nil
+	}
 	// extract x509 certificates from rawCerts (verifiedChains will be nil if InsecureSkipVerify is true)
 	certs := make([]*x509.Certificate, len(rawCerts))
 	for i, asn1Data := range rawCerts {
@@ -358,6 +362,7 @@ type RandCarrier struct {
 	RootCAs              *x509.CertPool
 	VerifyPeerCertByName []string
 	PinnedPeerCertSha256 [][]byte
+	AllowInsecure        bool
 }
 
 func (r *RandCarrier) Read(p []byte) (n int, err error) {
@@ -383,8 +388,10 @@ func (c *Config) GetTLSConfig(opts ...Option) *tls.Config {
 		RootCAs:              root,
 		VerifyPeerCertByName: slices.Clone(c.VerifyPeerCertByName),
 		PinnedPeerCertSha256: c.PinnedPeerCertSha256,
+		AllowInsecure:        c.AllowInsecure,
 	}
 	config := &tls.Config{
+		InsecureSkipVerify:     c.AllowInsecure,
 		Rand:                   randCarrier,
 		ClientSessionCache:     globalSessionCache,
 		RootCAs:                root,
@@ -598,7 +605,7 @@ var bundleCertPool = sync.OnceValue(func() *x509.CertPool {
 
 var systemCertPool = sync.OnceValue(func() *x509.CertPool {
 	pool, err := x509.SystemCertPool()
-	if err != nil {
+	if err != nil || pool == nil {
 		// use bundle cert pool as fallback
 		pool = bundleCertPool()
 	}

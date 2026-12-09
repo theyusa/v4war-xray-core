@@ -18,6 +18,7 @@ import (
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
+	"github.com/xtls/xray-core/features/dns"
 	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/features/policy"
 	"github.com/xtls/xray-core/features/stats"
@@ -60,6 +61,7 @@ type Handler struct {
 	streamSettings  *internet.MemoryStreamConfig
 	proxyConfig     proto.Message
 	proxy           proxy.Outbound
+	dnsClient       dns.Client
 	mux             *mux.ClientManager
 	xudp            *mux.ClientManager
 	udp443          string
@@ -71,8 +73,10 @@ type Handler struct {
 func NewHandler(ctx context.Context, config *core.OutboundHandlerConfig) (outbound.Handler, error) {
 	v := core.MustFromContext(ctx)
 	uplinkCounter, downlinkCounter := getStatCounter(v, config.Tag)
+	dnsClient, _ := v.GetFeature(dns.ClientType()).(dns.Client)
 	h := &Handler{
 		tag:             config.Tag,
+		dnsClient:       dnsClient,
 		uplinkCounter:   uplinkCounter,
 		downlinkCounter: downlinkCounter,
 	}
@@ -90,6 +94,9 @@ func NewHandler(ctx context.Context, config *core.OutboundHandlerConfig) (outbou
 				return nil, errors.New("failed to parse stream settings").Base(err)
 			}
 			h.streamSettings = mss
+			if w := internet.CoreWiringFromContext(ctx); w != nil {
+				w.RegisterOutbound(mss)
+			}
 		default:
 			return nil, errors.New("settings is not SenderConfig")
 		}
@@ -130,8 +137,9 @@ func NewHandler(ctx context.Context, config *core.OutboundHandlerConfig) (outbou
 					Enabled: true,
 					Picker: &mux.IncrementalWorkerPicker{
 						Factory: &mux.DialingWorkerFactory{
-							Proxy:  proxyHandler,
-							Dialer: h,
+							Context: core.ToBackgroundDetachedContext(ctx),
+							Proxy:   proxyHandler,
+							Dialer:  h,
 							Strategy: mux.ClientStrategy{
 								MaxConcurrency: uint32(config.Concurrency),
 								MaxConnection:  1024,
@@ -151,8 +159,9 @@ func NewHandler(ctx context.Context, config *core.OutboundHandlerConfig) (outbou
 					Enabled: true,
 					Picker: &mux.IncrementalWorkerPicker{
 						Factory: &mux.DialingWorkerFactory{
-							Proxy:  proxyHandler,
-							Dialer: h,
+							Context: core.ToBackgroundDetachedContext(ctx),
+							Proxy:   proxyHandler,
+							Dialer:  h,
 							Strategy: mux.ClientStrategy{
 								MaxConcurrency: uint32(config.XudpConcurrency),
 								MaxConnection:  1024,
@@ -184,7 +193,7 @@ func (h *Handler) Dispatch(ctx context.Context, link *transport.Link) {
 		if ob.Target.Network == net.Network_UDP && ob.OriginalTarget.Address != nil {
 			strategy = strategy.GetDynamicStrategy(ob.OriginalTarget.Address.Family())
 		}
-		ips, err := internet.LookupForIP(ob.Target.Address.Domain(), strategy, nil)
+		ips, err := internet.LookupForIPWithClient(h.dnsClient, ob.Target.Address.Domain(), strategy, nil)
 		if err != nil {
 			errors.LogInfoInner(ctx, err, "failed to resolve ip for target ", ob.Target.Address.Domain())
 			if h.senderSettings.TargetStrategy.ForceIP() {

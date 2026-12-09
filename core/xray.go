@@ -88,6 +88,8 @@ type Instance struct {
 	resolveLock                sync.Mutex
 
 	ctx context.Context
+
+	coreWiring *internet.CoreWiring
 }
 
 // Instance state
@@ -167,19 +169,23 @@ func OptionalFeatures(ctx context.Context, callback interface{}) error {
 // The instance is not started at this point.
 // To ensure Xray instance works properly, the config must contain one Dispatcher, one InboundHandlerManager and one OutboundHandlerManager. Other features are optional.
 func New(config *Config) (*Instance, error) {
-	server := &Instance{ctx: context.Background()}
-
-	done, err := initInstanceWithConfig(config, server)
-	if done {
-		return nil, err
-	}
-
-	return server, nil
+	return NewWithContext(context.Background(), config)
 }
 
 func NewWithContext(ctx context.Context, config *Config) (*Instance, error) {
-	server := &Instance{ctx: ctx}
+	return newWithWiring(ctx, config, &internet.CoreWiring{})
+}
 
+// NewProbe creates a short-lived instance whose pending dials and sockets are retired when ctx is canceled.
+func NewProbe(ctx context.Context, config *Config) (*Instance, error) {
+	if ctx.Done() == nil {
+		return nil, errors.New("a probe needs a cancellable context")
+	}
+	return newWithWiring(ctx, config, &internet.CoreWiring{Lifetime: ctx})
+}
+
+func newWithWiring(ctx context.Context, config *Config, wiring *internet.CoreWiring) (*Instance, error) {
+	server := &Instance{ctx: ctx, coreWiring: wiring}
 	done, err := initInstanceWithConfig(config, server)
 	if done {
 		return nil, err
@@ -194,6 +200,7 @@ func initInstanceWithConfig(config *Config, server *Instance) (bool, error) {
 	}
 	server.ctx = context.WithValue(server.ctx, "cone",
 		platform.NewEnvFlag(platform.UseCone).GetValue(func() string { return "" }) != "true")
+	server.ctx = internet.ContextWithCoreWiring(server.ctx, server.coreWiring)
 
 	for _, appSettings := range config.App {
 		settings, err := appSettings.GetInstance()

@@ -71,6 +71,25 @@ func TestInsecureCertificates(t *testing.T) {
 	if len(tlsConfig.CipherSuites) > 0 {
 		t.Fatal("Unexpected tls cipher suites list: ", tlsConfig.CipherSuites)
 	}
+	if tlsConfig.InsecureSkipVerify {
+		t.Fatal("Expected InsecureSkipVerify to be false by default")
+	}
+
+	insecureCfg := (&Config{AllowInsecure: true}).GetTLSConfig()
+	if !insecureCfg.InsecureSkipVerify {
+		t.Fatal("Expected InsecureSkipVerify to be true when AllowInsecure is true")
+	}
+	if err := insecureCfg.VerifyPeerCertificate(nil, nil); err != nil {
+		t.Fatalf("Expected VerifyPeerCertificate to return nil early when AllowInsecure is true and no pinning/name check is set: %v", err)
+	}
+
+	pinnedCfg := (&Config{
+		AllowInsecure:        true,
+		VerifyPeerCertByName: []string{"example.com"},
+	}).GetTLSConfig()
+	if err := pinnedCfg.VerifyPeerCertificate(nil, nil); err == nil {
+		t.Fatal("Expected VerifyPeerCertificate to enforce VerifyPeerCertByName even when AllowInsecure is true")
+	}
 }
 
 func BenchmarkCertificateIssuing(b *testing.B) {

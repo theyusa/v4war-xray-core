@@ -1,3 +1,5 @@
+//go:build !with_lite_protocols
+
 package all
 
 import (

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/dice"
@@ -46,6 +47,9 @@ func RegisterTransportDialer(protocol string, dialer dialFunc) error {
 
 // Dial dials a internet connection towards the given destination.
 func Dial(ctx context.Context, dest net.Destination, streamSettings *MemoryStreamConfig) (stat.Connection, error) {
+	if w := CoreWiringFromContext(ctx); w != nil && w.Lifetime != nil && w.Lifetime.Err() != nil {
+		return nil, w.Lifetime.Err()
+	}
 	if dest.Network == net.Network_TCP {
 		if streamSettings == nil {
 			s, err := ToMemoryStreamConfig(nil)
@@ -80,16 +84,28 @@ func DestIpAddress() net.IP {
 }
 
 var (
-	dnsClient dns.Client
-	obm       outbound.Manager
+	systemDialerAccess sync.RWMutex
+	dnsClient          dns.Client
+	obm                outbound.Manager
 )
 
+func systemDialerFeatures() (dns.Client, outbound.Manager) {
+	systemDialerAccess.RLock()
+	defer systemDialerAccess.RUnlock()
+	return dnsClient, obm
+}
+
 func LookupForIP(domain string, strategy DomainStrategy, localAddr net.Address) ([]net.IP, error) {
-	if dnsClient == nil {
+	client, _ := systemDialerFeatures()
+	return LookupForIPWithClient(client, domain, strategy, localAddr)
+}
+
+func LookupForIPWithClient(client dns.Client, domain string, strategy DomainStrategy, localAddr net.Address) ([]net.IP, error) {
+	if client == nil {
 		return nil, errors.New("DNS client not initialized")
 	}
 
-	ips, _, err := dnsClient.LookupIP(domain, dns.IPOption{
+	ips, _, err := client.LookupIP(domain, dns.IPOption{
 		IPv4Enable: (localAddr == nil && strategy.PreferIP4()) || (localAddr != nil && localAddr.Family().IsIPv4() && (strategy.PreferIP4() || strategy.FallbackIP4())),
 		IPv6Enable: (localAddr == nil && strategy.PreferIP6()) || (localAddr != nil && localAddr.Family().IsIPv6() && (strategy.PreferIP6() || strategy.FallbackIP6())),
 	})
@@ -224,6 +240,26 @@ func checkAddressPortStrategy(ctx context.Context, dest net.Destination, sockopt
 
 // DialSystem calls system dialer to create a network connection.
 func DialSystem(ctx context.Context, dest net.Destination, sockopt *SocketConfig) (net.Conn, error) {
+	wiring := CoreWiringFromContext(ctx)
+	if wiring == nil || wiring.Lifetime == nil {
+		return dialSystem(ctx, dest, sockopt, wiring)
+	}
+	owner := wiring.Lifetime
+	if err := owner.Err(); err != nil {
+		return nil, err
+	}
+	dialCtx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(owner, cancel)
+	defer stop()
+	defer cancel()
+	conn, err := dialSystem(dialCtx, dest, sockopt, wiring)
+	if conn != nil {
+		context.AfterFunc(owner, func() { conn.Close() })
+	}
+	return conn, err
+}
+
+func dialSystem(ctx context.Context, dest net.Destination, sockopt *SocketConfig, wiring *CoreWiring) (net.Conn, error) {
 	var src net.Address
 	outbounds := session.OutboundsFromContext(ctx)
 	var outboundName string
@@ -239,39 +275,85 @@ func DialSystem(ctx context.Context, dest net.Destination, sockopt *SocketConfig
 			origTargetAddr = ob.Target.Address
 		}
 	}
-	if sockopt == nil {
+
+	var (
+		wiredResolver dns.Client
+		wiredStrategy DomainStrategy
+		bindIface     string
+		bindMark      uint32
+		bindActive    bool
+	)
+	if wiring != nil {
+		wiredResolver, wiredStrategy = wiring.dnsResolution()
+		bindIface, bindMark, bindActive = wiring.bindState(sockopt)
+	}
+
+	if bindActive && bindIface == "" && !isLoopbackDestination(dest) {
+		return nil, errors.New("core: no default interface available to bind egress")
+	}
+
+	if bindActive && bindIface != "" && !isLoopbackDestination(dest) {
+		sockopt = withEgressBind(sockopt, bindIface, bindMark)
+	}
+
+	if sockopt == nil && wiredResolver == nil {
 		return effectiveSystemDialer.Dial(ctx, src, dest, sockopt)
 	}
 
-	if newDest, err := checkAddressPortStrategy(ctx, dest, sockopt); err == nil && newDest != nil {
-		errors.LogInfo(ctx, "replace destination with "+newDest.String())
-		dest = *newDest
+	instanceDNS, instanceOBM := instanceFeatures(ctx)
+
+	if sockopt != nil {
+		if newDest, err := checkAddressPortStrategy(ctx, dest, sockopt); err == nil && newDest != nil {
+			errors.LogInfo(ctx, "replace destination with "+newDest.String())
+			dest = *newDest
+		}
 	}
 
-	if sockopt.DomainStrategy.HasStrategy() && dest.Address.Family().IsDomain() {
-		finalStrategy := sockopt.DomainStrategy
+	resolveStrategy := DomainStrategy_AS_IS
+	resolveClient := instanceDNS
+	wiredResolved := false
+	if sockopt != nil && sockopt.DomainStrategy.HasStrategy() {
+		resolveStrategy = sockopt.DomainStrategy
+	} else if wiredResolver != nil {
+		resolveStrategy = wiredStrategy
+		resolveClient = wiredResolver
+		wiredResolved = true
+	}
+
+	if resolveStrategy.HasStrategy() && dest.Address.Family().IsDomain() {
+		finalStrategy := resolveStrategy
 		if outboundName == "freedom" && dest.Network == net.Network_UDP && origTargetAddr != nil && src == nil {
 			finalStrategy = finalStrategy.GetDynamicStrategy(origTargetAddr.Family())
 		}
-		ips, err := LookupForIP(dest.Address.Domain(), finalStrategy, src)
+		ips, err := LookupForIPWithClient(resolveClient, dest.Address.Domain(), finalStrategy, src)
+		if wiring != nil && wiring.Lifetime != nil && wiring.Lifetime.Err() != nil {
+			return nil, wiring.Lifetime.Err()
+		}
 		if err != nil {
 			errors.LogErrorInner(ctx, err, "failed to resolve ip")
-			if sockopt.DomainStrategy.ForceIP() {
+			if resolveStrategy.ForceIP() {
 				return nil, err
 			}
-		} else if sockopt.HappyEyeballs == nil || sockopt.HappyEyeballs.TryDelayMs == 0 || sockopt.HappyEyeballs.MaxConcurrentTry == 0 || len(ips) < 2 || len(sockopt.DialerProxy) > 0 || dest.Network != net.Network_TCP {
-			dest.Address = net.IPAddress(ips[dice.Roll(len(ips))])
+		} else if sockopt == nil || sockopt.HappyEyeballs == nil || sockopt.HappyEyeballs.TryDelayMs == 0 || sockopt.HappyEyeballs.MaxConcurrentTry == 0 || len(ips) < 2 || len(sockopt.DialerProxy) > 0 || dest.Network != net.Network_TCP {
+			if wiredResolved && (sockopt == nil || len(sockopt.DialerProxy) == 0) {
+				return dialSerial(ctx, src, ips, dest, sockopt)
+			}
+			pick := 0
+			if !wiredResolved {
+				pick = dice.Roll(len(ips))
+			}
+			dest.Address = net.IPAddress(ips[pick])
 			errors.LogInfo(ctx, "replace destination with "+dest.String())
 		} else {
 			return TcpRaceDial(ctx, src, ips, dest.Port, sockopt, dest.Address.String())
 		}
 	}
 
-	if len(sockopt.DialerProxy) > 0 {
-		if obm == nil {
+	if sockopt != nil && len(sockopt.DialerProxy) > 0 {
+		if instanceOBM == nil {
 			return nil, errors.New("there is no outbound manager for dialerProxy")
 		}
-		h := obm.GetHandler(sockopt.DialerProxy)
+		h := instanceOBM.GetHandler(sockopt.DialerProxy)
 		if h == nil {
 			return nil, errors.New("there is no outbound handler for dialerProxy")
 		}
@@ -282,6 +364,8 @@ func DialSystem(ctx context.Context, dest net.Destination, sockopt *SocketConfig
 }
 
 func InitSystemDialer(dc dns.Client, om outbound.Manager) {
+	systemDialerAccess.Lock()
+	defer systemDialerAccess.Unlock()
 	dnsClient = dc
 	obm = om
 }
