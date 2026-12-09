@@ -1,0 +1,115 @@
+name: Sync Upstream XTLS/Xray-core
+
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Optional upstream XTLS/Xray-core tag/ref (defaults to latest release)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Sync and test upstream
+        id: sync
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config merge.keep-fork.driver "true"
+
+          git remote add upstream https://github.com/XTLS/Xray-core.git 2>/dev/null || \
+            git remote set-url upstream https://github.com/XTLS/Xray-core.git
+
+          TARGET_TAG="${INPUT_REF}"
+          if [ -z "$TARGET_TAG" ]; then
+            TARGET_TAG=$(gh release view -R XTLS/Xray-core --json tagName -q .tagName)
+          fi
+          echo "target_tag=$TARGET_TAG" >> "$GITHUB_OUTPUT"
+          echo "Target upstream ref: $TARGET_TAG"
+
+          git fetch --tags --force upstream
+          git fetch upstream "$TARGET_TAG"
+
+          TARGET_SHA=$(git rev-parse "${TARGET_TAG}^{commit}")
+          if git merge-base --is-ancestor "$TARGET_SHA" HEAD; then
+            echo "Already up to date with $TARGET_TAG ($TARGET_SHA)."
+            exit 0
+          fi
+
+          ORIG_SHA=$(git rev-parse HEAD)
+          STANDALONE_FILES=(
+            .gitattributes
+            .github/workflows/sync-upstream.yml
+            scripts/apply_v4war_patches.py
+            core/wiring.go
+            transport/internet/wiring.go
+            main/distro/all/lite.go
+            infra/conf/transport_security_test.go
+          )
+
+          if git rebase --empty=drop "$TARGET_SHA"; then
+            echo "Rebase onto $TARGET_TAG succeeded cleanly."
+            python3 scripts/apply_v4war_patches.py
+            if [ -n "$(git status --porcelain)" ]; then
+              git add -A
+              git commit --amend --no-edit
+            fi
+          else
+            echo "Rebase conflicted; falling back to reset + standalone restore + apply_v4war_patches.py"
+            git rebase --abort || true
+            git reset --hard "$TARGET_SHA"
+            git checkout "$ORIG_SHA" -- "${STANDALONE_FILES[@]}"
+            python3 scripts/apply_v4war_patches.py
+            git add -A
+            git commit -m "v4war: sync to ${TARGET_TAG} and apply v4war patches"
+          fi
+
+          go test ./transport/internet/tls/... ./infra/conf/...
+          GOOS=android GOARCH=arm64 go build -tags with_lite_protocols ./core/...
+
+          git push --force-with-lease origin HEAD:main
+          echo "Pushed updated main ($(git rev-parse HEAD)) for $TARGET_TAG."
+
+      - name: Report failure via deduplicated issue
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TITLE="[sync-upstream] Failed to sync XTLS/Xray-core"
+          BODY="Automated upstream sync failed in run ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }} (target: \`${{ steps.sync.outputs.target_tag || 'latest' }}\`)."
+          EXISTING=$(gh issue list -R "${{ github.repository }}" --state open --search "in:title \"${TITLE}\"" --json number -q '.[0].number // empty')
+          if [ -n "$EXISTING" ]; then
+            gh issue comment "$EXISTING" -R "${{ github.repository }}" --body "$BODY"
+          else
+            gh issue create -R "${{ github.repository }}" --title "$TITLE" --body "$BODY"
+          fi

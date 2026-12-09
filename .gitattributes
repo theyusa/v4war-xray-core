@@ -1,0 +1,7 @@
+.gitattributes merge=keep-fork
+.github/workflows/sync-upstream.yml merge=keep-fork
+scripts/apply_v4war_patches.py merge=keep-fork
+core/wiring.go merge=keep-fork
+transport/internet/wiring.go merge=keep-fork
+main/distro/all/lite.go merge=keep-fork
+infra/conf/transport_security_test.go merge=keep-fork
