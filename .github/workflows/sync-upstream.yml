@@ -21,12 +21,13 @@ jobs:
       - name: Checkout fork
         uses: actions/checkout@v4
         with:
+          ref: main
           fetch-depth: 0
 
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version: '1.27.x'
           cache: true
 
       - name: Setup Python
@@ -44,59 +45,35 @@ jobs:
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git config merge.keep-fork.driver "true"
 
           git remote add upstream https://github.com/XTLS/Xray-core.git 2>/dev/null || \
             git remote set-url upstream https://github.com/XTLS/Xray-core.git
 
           TARGET_TAG="${INPUT_REF}"
           if [ -z "$TARGET_TAG" ]; then
-            TARGET_TAG=$(gh release view -R XTLS/Xray-core --json tagName -q .tagName)
+            TARGET_TAG=$(gh api 'repos/XTLS/Xray-core/releases?per_page=100' --jq '[.[] | select(.draft == false)] | max_by(.published_at) | .tag_name')
           fi
+          [[ "$TARGET_TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ && "$TARGET_TAG" != null ]]
           echo "target_tag=$TARGET_TAG" >> "$GITHUB_OUTPUT"
-          echo "Target upstream ref: $TARGET_TAG"
-
-          git fetch --tags --force upstream
-          git fetch upstream "$TARGET_TAG"
-
-          TARGET_SHA=$(git rev-parse "${TARGET_TAG}^{commit}")
+          git fetch --no-tags upstream "$TARGET_TAG"
+          TARGET_SHA=$(git rev-parse 'FETCH_HEAD^{commit}')
           if git merge-base --is-ancestor "$TARGET_SHA" HEAD; then
             echo "Already up to date with $TARGET_TAG ($TARGET_SHA)."
             exit 0
           fi
 
-          ORIG_SHA=$(git rev-parse HEAD)
-          STANDALONE_FILES=(
-            .gitattributes
-            .github/workflows/sync-upstream.yml
-            scripts/apply_v4war_patches.py
-            core/wiring.go
-            transport/internet/wiring.go
-            main/distro/all/lite.go
-            infra/conf/transport_security_test.go
-          )
-
-          if git rebase --empty=drop "$TARGET_SHA"; then
-            echo "Rebase onto $TARGET_TAG succeeded cleanly."
-            python3 scripts/apply_v4war_patches.py
-            if [ -n "$(git status --porcelain)" ]; then
-              git add -A
-              git commit --amend --no-edit
-            fi
-          else
-            echo "Rebase conflicted; falling back to reset + standalone restore + apply_v4war_patches.py"
-            git rebase --abort || true
-            git reset --hard "$TARGET_SHA"
-            git checkout "$ORIG_SHA" -- "${STANDALONE_FILES[@]}"
-            python3 scripts/apply_v4war_patches.py
-            git add -A
-            git commit -m "v4war: sync to ${TARGET_TAG} and apply v4war patches"
-          fi
-
+          # A conflict needs a reviewed resolution. Never reconstruct the fork from a file list.
+          git merge --no-ff --no-edit "$TARGET_SHA"
+          git diff --exit-code HEAD^1 HEAD -- .github/workflows/sync-upstream.yml
           go test ./transport/internet/tls/... ./infra/conf/...
-          GOOS=android GOARCH=arm64 go build -tags with_lite_protocols ./core/...
-
-          git push --force-with-lease origin HEAD:main
+          export GOOS=android GOARCH=arm64 CGO_ENABLED=0
+          go build -tags with_lite_protocols ./core/... ./main/distro/all
+          go list -deps -tags with_lite_protocols ./main/distro/all > "$RUNNER_TEMP/lite-deps"
+          for transport in kcp xdrive; do
+            grep -Fx "github.com/xtls/xray-core/transport/internet/$transport" "$RUNNER_TEMP/lite-deps"
+          done
+          git diff --exit-code
+          git push origin HEAD:main
           echo "Pushed updated main ($(git rev-parse HEAD)) for $TARGET_TAG."
 
       - name: Report failure via deduplicated issue
