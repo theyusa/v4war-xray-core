@@ -50,12 +50,14 @@ type clientConn struct {
 }
 
 var (
-	globalDialerMap    map[dialerConf]*clientConn
-	globalDialerAccess sync.Mutex
+	globalDialerMap            map[dialerConf]*clientConn
+	globalDialerAccess         sync.Mutex
+	globalDialerCleanerRunning bool
 )
 
 func cleanDialers() {
 	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
 	for range ticker.C {
 		var closed []*clientConn
 		globalDialerAccess.Lock()
@@ -64,6 +66,14 @@ func cleanDialers() {
 				closed = append(closed, client)
 				delete(globalDialerMap, key)
 			}
+		}
+		if len(globalDialerMap) == 0 {
+			globalDialerCleanerRunning = false
+			globalDialerAccess.Unlock()
+			for _, client := range closed {
+				client.Close()
+			}
+			return
 		}
 		globalDialerAccess.Unlock()
 		for _, client := range closed {
@@ -104,7 +114,6 @@ func getGrpcClient(ctx context.Context, dest net.Destination, streamSettings *in
 
 	if globalDialerMap == nil {
 		globalDialerMap = make(map[dialerConf]*clientConn)
-		go cleanDialers()
 	}
 	tlsConfig := tls.ConfigFromStreamSettings(streamSettings)
 	realityConfig := reality.ConfigFromStreamSettings(streamSettings)
@@ -225,6 +234,10 @@ func getGrpcClient(ctx context.Context, dest net.Destination, streamSettings *in
 		setUserAgent(conn, userAgent)
 		conn.Connect()
 		globalDialerMap[dialerConf{dest, streamSettings}] = &clientConn{conn, core.FromContext(ctx)}
+		if !globalDialerCleanerRunning {
+			globalDialerCleanerRunning = true
+			go cleanDialers()
+		}
 	}
 	return conn, err
 }

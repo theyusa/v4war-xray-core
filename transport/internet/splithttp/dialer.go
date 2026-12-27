@@ -41,8 +41,9 @@ type dialerConf struct {
 }
 
 var (
-	globalDialerMap    map[dialerConf]*XmuxManager
-	globalDialerAccess sync.Mutex
+	globalDialerMap            map[dialerConf]*XmuxManager
+	globalDialerAccess         sync.Mutex
+	globalDialerCleanerRunning bool
 )
 
 func getHTTPClient(ctx context.Context, dest net.Destination, streamSettings *internet.MemoryStreamConfig) (DialerClient, *XmuxClient) {
@@ -57,7 +58,6 @@ func getHTTPClient(ctx context.Context, dest net.Destination, streamSettings *in
 
 	if globalDialerMap == nil {
 		globalDialerMap = make(map[dialerConf]*XmuxManager)
-		go cleanDialers()
 	}
 
 	key := dialerConf{dest, streamSettings}
@@ -76,6 +76,10 @@ func getHTTPClient(ctx context.Context, dest net.Destination, streamSettings *in
 		})
 		xmuxManager.instance = core.FromContext(ctx)
 		globalDialerMap[key] = xmuxManager
+		if !globalDialerCleanerRunning {
+			globalDialerCleanerRunning = true
+			go cleanDialers()
+		}
 	}
 
 	xmuxClient := xmuxManager.GetXmuxClient(ctx)
@@ -84,6 +88,7 @@ func getHTTPClient(ctx context.Context, dest net.Destination, streamSettings *in
 
 func cleanDialers() {
 	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
 	for range ticker.C {
 		var closed []*XmuxManager
 		globalDialerAccess.Lock()
@@ -92,6 +97,14 @@ func cleanDialers() {
 				closed = append(closed, xmuxManager)
 				delete(globalDialerMap, key)
 			}
+		}
+		if len(globalDialerMap) == 0 {
+			globalDialerCleanerRunning = false
+			globalDialerAccess.Unlock()
+			for _, xmuxManager := range closed {
+				xmuxManager.Close()
+			}
+			return
 		}
 		globalDialerAccess.Unlock()
 		for _, xmuxManager := range closed {
