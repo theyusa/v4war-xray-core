@@ -17,42 +17,25 @@ import (
 // lifetime cancellation for short-lived probe instances, and a dedicated outbound
 // DNS resolver + strategy.
 type CoreWiring struct {
-	Lifetime     context.Context
-	mu           sync.RWMutex
-	iface        string
-	mark         uint32
-	bindActive   bool
-	boundStreams []boundStream
-	ifacePinned  map[string]bool
-	dnsResolver  dns.Client
-	dnsStrategy  DomainStrategy
+	Lifetime    context.Context
+	mu          sync.RWMutex
+	iface       string
+	mark        uint32
+	bindActive  bool
+	ifacePinned map[string]bool
+	dnsResolver dns.Client
+	dnsStrategy DomainStrategy
 }
 
-type boundStream struct {
-	mss *MemoryStreamConfig
-	pin string
-}
-
-func (b boundStream) bind(iface string, mark uint32) {
-	if b.pin != "" {
-		iface = b.pin
-	}
-	bindStreamEgress(b.mss, iface, mark)
-}
-
+// RegisterOutbound records explicit pins. The stream settings are shared by
+// transport dialers and stay immutable when the default interface changes.
 func (w *CoreWiring) RegisterOutbound(mss *MemoryStreamConfig) {
 	if mss == nil {
 		return
 	}
 	w.mu.Lock()
-	b := boundStream{mss: mss}
 	if sc := mss.SocketSettings; sc != nil && w.isPin(sc.Interface) {
-		b.pin = sc.Interface
-		w.noteIface(b.pin, true)
-	}
-	w.boundStreams = append(w.boundStreams, b)
-	if w.bindActive {
-		b.bind(w.iface, w.mark)
+		w.noteIface(sc.Interface, true)
 	}
 	w.mu.Unlock()
 }
@@ -64,9 +47,6 @@ func (w *CoreWiring) SetEgress(name string, mark uint32) {
 	w.bindActive = true
 	if name != "" {
 		w.noteIface(name, false)
-	}
-	for _, b := range w.boundStreams {
-		b.bind(name, mark)
 	}
 	w.mu.Unlock()
 }
@@ -81,10 +61,6 @@ func (w *CoreWiring) noteIface(name string, pinned bool) {
 		w.ifacePinned = make(map[string]bool)
 	}
 	w.ifacePinned[name] = w.ifacePinned[name] || pinned
-}
-
-func bindStreamEgress(mss *MemoryStreamConfig, iface string, mark uint32) {
-	mss.SocketSettings = withEgressBind(mss.SocketSettings, iface, mark)
 }
 
 func withEgressBind(sc *SocketConfig, iface string, mark uint32) *SocketConfig {
