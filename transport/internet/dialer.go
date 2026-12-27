@@ -254,7 +254,7 @@ func DialSystem(ctx context.Context, dest net.Destination, sockopt *SocketConfig
 	defer cancel()
 	conn, err := dialSystem(dialCtx, dest, sockopt, wiring)
 	if conn != nil {
-		context.AfterFunc(owner, func() { conn.Close() })
+		conn = bindDialLifetime(owner, conn)
 	}
 	return conn, err
 }

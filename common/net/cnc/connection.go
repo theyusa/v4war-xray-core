@@ -1,6 +1,7 @@
 package cnc
 
 import (
+	"context"
 	"io"
 	"time"
 
@@ -84,12 +85,13 @@ func NewConnection(opts ...ConnectionOption) net.Conn {
 }
 
 type Connection struct {
-	reader  *buf.BufferedReader
-	writer  buf.Writer
-	done    *done.Instance
-	onClose io.Closer
-	local   net.Addr
-	remote  net.Addr
+	reader        *buf.BufferedReader
+	writer        buf.Writer
+	done          *done.Instance
+	onClose       io.Closer
+	closeOnCancel func() error
+	local         net.Addr
+	remote        net.Addr
 }
 
 func (c *Connection) Read(b []byte) (int, error) {
@@ -124,6 +126,18 @@ func (c *Connection) WriteMultiBuffer(mb buf.MultiBuffer) error {
 
 // Close implements net.Conn.Close().
 func (c *Connection) Close() error {
+	if c.closeOnCancel != nil {
+		return c.closeOnCancel()
+	}
+	return c.close()
+}
+
+// BindLifetime must be called before returning the connection to its caller.
+func (c *Connection) BindLifetime(owner context.Context) {
+	c.closeOnCancel = net.CloseWithLifetime(owner, c.close)
+}
+
+func (c *Connection) close() error {
 	common.Must(c.done.Close())
 	common.Interrupt(c.reader)
 	common.Close(c.writer)
