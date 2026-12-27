@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 
@@ -248,9 +249,11 @@ func Test_ListenXHAndDial_QUIC(t *testing.T) {
 		},
 	}
 
-	serverClosed := false
+	serverClosed := make(chan struct{})
+	markServerClosed := sync.OnceFunc(func() { close(serverClosed) })
 	listen, err := ListenXH(context.Background(), net.LocalHostIP, listenPort, streamSettings, func(conn stat.Connection) {
 		go func() {
+			defer markServerClosed()
 			defer conn.Close()
 
 			b := buf.New()
@@ -263,8 +266,6 @@ func Test_ListenXHAndDial_QUIC(t *testing.T) {
 				}
 				common.Must2(conn.Write(b.Bytes()))
 			}
-
-			serverClosed = true
 		}()
 	})
 	common.Must(err)
@@ -297,8 +298,9 @@ func Test_ListenXHAndDial_QUIC(t *testing.T) {
 	}
 
 	conn.Close()
-	time.Sleep(100 * time.Millisecond)
-	if !serverClosed {
+	select {
+	case <-serverClosed:
+	case <-time.After(2 * time.Second):
 		t.Error("server did not get closed")
 	}
 
