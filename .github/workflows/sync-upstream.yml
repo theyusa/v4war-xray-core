@@ -19,13 +19,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout fork
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: main
           fetch-depth: 0
 
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version: '1.27.x'
           cache: true
@@ -79,9 +79,9 @@ jobs:
           set -euo pipefail
           TITLE="[sync-upstream] Failed to sync XTLS/Xray-core"
           BODY="Automated upstream sync failed in run ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }} (target: \`${{ steps.sync.outputs.target_tag || 'latest' }}\`)."
-          EXISTING=$(gh issue list -R "${{ github.repository }}" --state open --search "in:title \"${TITLE}\"" --json number -q '.[0].number // empty')
+          EXISTING=$(gh issue list -R "${{ github.repository }}" --state open --search "in:title \"${TITLE}\"" --json number -q '.[0].number // empty' 2>/dev/null || true)
           if [ -n "$EXISTING" ]; then
-            gh issue comment "$EXISTING" -R "${{ github.repository }}" --body "$BODY"
+            gh issue comment "$EXISTING" -R "${{ github.repository }}" --body "$BODY" 2>/dev/null || echo "::warning::$BODY"
           else
-            gh issue create -R "${{ github.repository }}" --title "$TITLE" --body "$BODY"
+            gh issue create -R "${{ github.repository }}" --title "$TITLE" --body "$BODY" 2>/dev/null || echo "::warning::$BODY"
           fi
