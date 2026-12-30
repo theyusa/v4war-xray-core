@@ -19,10 +19,11 @@ import (
 	// Fix dependency cycle caused by core import in internet package.
 	_ "github.com/xtls/xray-core/transport/internet/tagged/taggedimpl"
 
-	// Lite proxies: socks, trojan, vless, vmess, shadowsocks, freedom, blackhole, dns.
+	// Lite proxies: socks, trojan, vless, vmess, shadowsocks, hysteria, freedom, blackhole, dns.
 	_ "github.com/xtls/xray-core/proxy/blackhole"
 	_ "github.com/xtls/xray-core/proxy/dns"
 	_ "github.com/xtls/xray-core/proxy/freedom"
+	_ "github.com/xtls/xray-core/proxy/hysteria"
 	_ "github.com/xtls/xray-core/proxy/shadowsocks"
 	_ "github.com/xtls/xray-core/proxy/socks"
 	_ "github.com/xtls/xray-core/proxy/trojan"
@@ -31,9 +32,10 @@ import (
 	_ "github.com/xtls/xray-core/proxy/vmess/inbound"
 	_ "github.com/xtls/xray-core/proxy/vmess/outbound"
 
-	// Lite transports: raw (tcp), grpc, xhttp (splithttp), httpupgrade, ws, kcp (mkcp), xdrive, plus tls/reality/udp.
+	// Lite transports: raw (tcp), grpc, xhttp (splithttp), httpupgrade, hysteria, ws, kcp (mkcp), xdrive, plus tls/reality/udp.
 	_ "github.com/xtls/xray-core/transport/internet/grpc"
 	_ "github.com/xtls/xray-core/transport/internet/httpupgrade"
+	_ "github.com/xtls/xray-core/transport/internet/hysteria"
 	_ "github.com/xtls/xray-core/transport/internet/kcp"
 	_ "github.com/xtls/xray-core/transport/internet/reality"
 	_ "github.com/xtls/xray-core/transport/internet/splithttp"
