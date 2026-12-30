@@ -1,8 +1,6 @@
 name: Sync Upstream XTLS/Xray-core
 
 on:
-  schedule:
-    - cron: '0 3 * * *'
   workflow_dispatch:
     inputs:
       ref:
