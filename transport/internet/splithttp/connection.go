@@ -9,6 +9,7 @@ import (
 type splitConn struct {
 	writer     io.WriteCloser
 	reader     io.ReadCloser
+	upload     io.Closer
 	remoteAddr net.Addr
 	localAddr  net.Addr
 	onClose    func()
@@ -24,20 +25,21 @@ func (c *splitConn) Read(b []byte) (int, error) {
 
 func (c *splitConn) Close() error {
 	if c.onClose != nil {
-		c.onClose()
+		defer c.onClose()
 	}
 
 	err := c.writer.Close()
 	err2 := c.reader.Close()
+	if c.upload != nil {
+		if uploadErr := c.upload.Close(); err2 == nil {
+			err2 = uploadErr
+		}
+	}
 	if err != nil {
 		return err
 	}
 
-	if err2 != nil {
-		return err
-	}
-
-	return nil
+	return err2
 }
 
 func (c *splitConn) LocalAddr() net.Addr {

@@ -54,9 +54,11 @@ type Handler struct {
 	encryption    *encryption.ClientInstance
 	reverse       *Reverse
 
-	testpre  uint32
-	initpre  sync.Once
-	preConns chan *ConnExpire
+	testpre   uint32
+	initpre   sync.Once
+	preConns  chan *ConnExpire
+	preCtx    context.Context
+	preCancel context.CancelFunc
 }
 
 type ConnExpire struct {
@@ -127,19 +129,50 @@ func New(ctx context.Context, config *Config) (*Handler, error) {
 	}
 
 	handler.testpre = a.Testpre
+	if handler.testpre > 0 {
+		handler.preCtx, handler.preCancel = context.WithCancel(core.ToBackgroundDetachedContext(ctx))
+		handler.preConns = make(chan *ConnExpire)
+	}
 
 	return handler, nil
 }
 
 // Close implements common.Closable.Close().
 func (h *Handler) Close() error {
-	if h.preConns != nil {
-		close(h.preConns)
+	if h.preCancel != nil {
+		h.preCancel()
 	}
 	if h.reverse != nil {
 		return h.reverse.Close()
 	}
 	return nil
+}
+
+func (h *Handler) preConnect(ctx context.Context, dialer internet.Dialer, dest net.Destination) {
+	for ctx.Err() == nil {
+		conn, err := dialer.Dial(ctx, dest)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			errors.LogWarningInner(ctx, err, "pre-connect failed")
+		} else {
+			select {
+			case <-ctx.Done():
+				conn.Close()
+				return
+			case h.preConns <- &ConnExpire{Conn: conn, Expire: time.Now().Add(2 * time.Minute)}:
+			}
+		}
+		// Back off on failures too, and stop immediately on handler close.
+		timer := time.NewTimer(200 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
 }
 
 // Process implements proxy.Outbound.Process().
@@ -156,33 +189,31 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 
 	if h.testpre > 0 && h.reverse == nil {
 		h.initpre.Do(func() {
-			h.preConns = make(chan *ConnExpire)
-			for range h.testpre { // TODO: randomize
-				go func() {
-					defer func() { recover() }()
-					ctx := xctx.ContextWithID(context.Background(), session.NewID())
-					for {
-						conn, err := dialer.Dial(ctx, rec.Destination)
-						if err != nil {
-							errors.LogWarningInner(ctx, err, "pre-connect failed")
-							continue
-						}
-						h.preConns <- &ConnExpire{Conn: conn, Expire: time.Now().Add(time.Minute * 2)} // TODO: customize & randomize
-						time.Sleep(time.Millisecond * 200)                                             // TODO: customize & randomize
-					}
-				}()
+			// A pre-connect belongs to the handler lifetime, with its instance's
+			// DNS and interface wiring. Each worker owns its outbound metadata.
+			for range h.testpre {
+				preOutbound := &session.Outbound{Tag: ob.Tag, Name: ob.Name, Target: rec.Destination, Gateway: ob.Gateway}
+				workerCtx := session.ContextWithOutbounds(h.preCtx, []*session.Outbound{preOutbound})
+				workerCtx = xctx.ContextWithID(workerCtx, session.NewID())
+				go h.preConnect(workerCtx, dialer, rec.Destination)
 			}
 		})
 		for {
-			connTime := <-h.preConns
-			if connTime == nil {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-h.preCtx.Done():
 				return errors.New("closed handler")
+			case connTime := <-h.preConns:
+				if time.Now().Before(connTime.Expire) {
+					conn = connTime.Conn
+				} else {
+					connTime.Conn.Close()
+				}
 			}
-			if time.Now().Before(connTime.Expire) {
-				conn = connTime.Conn
+			if conn != nil {
 				break
 			}
-			connTime.Conn.Close()
 		}
 	}
 

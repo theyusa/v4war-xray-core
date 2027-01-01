@@ -24,20 +24,37 @@ type XmuxClient struct {
 	LeftRequests atomic.Int32
 	UnreusableAt time.Time
 	NotUsed      atomic.Bool
+	references   atomic.Int32
+	retired      atomic.Bool
+}
+
+// Holds cover the selection window and the independent upload goroutines.
+func (c *XmuxClient) hold() {
+	if c != nil {
+		c.references.Add(1)
+	}
+}
+
+func (c *XmuxClient) release() {
+	if c != nil {
+		c.references.Add(-1)
+		c.maybeClose()
+	}
 }
 
 func (c *XmuxClient) AddRunning() {
+	c.hold()
 	c.Running.Add(1)
 }
 
 func (c *XmuxClient) DoneRunning() {
 	c.Running.Add(-1)
-	c.maybeClose()
+	c.release()
 }
 
 // close the XmuxConn if it is not used and has no running requests
 func (c *XmuxClient) maybeClose() {
-	if c.NotUsed.Load() && c.Running.Load() <= 0 {
+	if c.NotUsed.Load() && c.references.Load() == 0 && c.retired.CompareAndSwap(false, true) {
 		common.Close(c.XmuxConn)
 	}
 }
@@ -110,7 +127,9 @@ func (m *XmuxManager) getXmuxClient(ctx context.Context, create bool) *XmuxClien
 				", UnreusableAt = ", xmuxClient.UnreusableAt)
 			xmuxClient.NotUsed.Store(true)
 			xmuxClient.maybeClose()
-			m.xmuxClients = append(m.xmuxClients[:i], m.xmuxClients[i+1:]...)
+			copy(m.xmuxClients[i:], m.xmuxClients[i+1:])
+			m.xmuxClients[len(m.xmuxClients)-1] = nil
+			m.xmuxClients = m.xmuxClients[:len(m.xmuxClients)-1]
 		} else {
 			i++
 		}
