@@ -9,6 +9,7 @@ import (
 	"net/http/httptrace"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/apernet/quic-go/http3"
 	"github.com/xtls/xray-core/common"
@@ -121,8 +122,10 @@ func (c *DefaultDialerClient) OpenStream(ctx context.Context, url string, sessio
 }
 
 func (c *DefaultDialerClient) PostPacket(ctx context.Context, url string, sessionId string, seqStr string, payload buf.MultiBuffer) error {
+	postCtx, postCancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer postCancel()
 	method := c.transportConfig.GetNormalizedUplinkHTTPMethod()
-	req, err := http.NewRequestWithContext(context.WithoutCancel(ctx), method, url, nil)
+	req, err := http.NewRequestWithContext(postCtx, method, url, nil)
 	if err != nil {
 		return err
 	}
@@ -154,7 +157,7 @@ func (c *DefaultDialerClient) PostPacket(ctx context.Context, url string, sessio
 			uploadConn := c.takeUploadConn()
 			newConnection := uploadConn == nil
 			if newConnection {
-				newConn, err := c.dialUploadConn(context.WithoutCancel(ctx))
+				newConn, err := c.dialUploadConn(postCtx)
 				if err != nil {
 					return err
 				}
